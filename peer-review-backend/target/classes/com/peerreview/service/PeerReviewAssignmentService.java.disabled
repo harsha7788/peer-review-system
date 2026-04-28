@@ -1,0 +1,149 @@
+package com.peerreview.service;
+
+import com.peerreview.dto.ReviewAssignmentDTO;
+import com.peerreview.model.ReviewAssignment;
+import com.peerreview.model.Submission;
+import com.peerreview.model.User;
+import com.peerreview.repository.ReviewAssignmentRepository;
+import com.peerreview.repository.SubmissionRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+public class PeerReviewAssignmentService {
+
+    private static final int MIN_REVIEWERS = 2;
+    private static final int MAX_REVIEWERS = 3;
+
+    private final SubmissionRepository submissionRepository;
+    private final ReviewAssignmentRepository reviewAssignmentRepository;
+
+    public PeerReviewAssignmentService(SubmissionRepository submissionRepository, ReviewAssignmentRepository reviewAssignmentRepository) {
+        this.submissionRepository = submissionRepository;
+        this.reviewAssignmentRepository = reviewAssignmentRepository;
+    }
+
+    /**
+     * Assigns peer reviewers for all submissions under a given assignment.
+     *
+     * Algorithm:
+     *  1. Reject if already assigned or fewer than 2 submissions exist.
+     *  2. Build a reviewer load map (how many reviews each student is already doing).
+     *  3. For each submission (sorted by fewest current reviewers first),
+     *     pick eligible reviewers — not the submitter, not already assigned —
+     *     preferring the least-loaded ones to keep distribution balanced.
+     *  4. Persist all assignments in one batch save.
+     */
+    @Transactional
+    public List<ReviewAssignment> assignPeerReviews(Long assignmentId) {
+        List<Submission> submissions = submissionRepository.findByAssignmentId(assignmentId);
+
+        if (submissions.size() < 2) {
+            throw new IllegalStateException(
+                "Need at least 2 submissions to assign peer reviews, found: " + submissions.size()
+            );
+        }
+
+        if (reviewAssignmentRepository.countByAssignmentId(assignmentId) > 0) {
+            throw new IllegalStateException(
+                "Peer reviews have already been assigned for assignment: " + assignmentId
+            );
+        }
+
+        // Determine target reviewers per submission (2 or 3 based on pool size)
+        int reviewersPerSubmission = submissions.size() >= 4 ? MAX_REVIEWERS : MIN_REVIEWERS;
+
+        // Map: submissionId -> list of assigned reviewer IDs (built incrementally)
+        Map<Long, Set<Long>> submissionReviewers = new HashMap<>();
+        submissions.forEach(s -> submissionReviewers.put(s.getId(), new HashSet<>()));
+
+        // Map: reviewerId -> number of reviews assigned (load tracking)
+        Map<Long, Integer> reviewerLoad = new HashMap<>();
+        submissions.forEach(s -> reviewerLoad.put(s.getStudent().getId(), 0));
+
+        // All students who submitted
+        List<User> allStudents = submissions.stream()
+                .map(Submission::getStudent)
+                .collect(Collectors.toList());
+
+        // Shuffle submissions to avoid positional bias across runs
+        List<Submission> shuffled = new ArrayList<>(submissions);
+        Collections.shuffle(shuffled);
+
+        // Sort by fewest assigned reviewers first so under-reviewed submissions get priority
+        shuffled.sort(Comparator.comparingInt(s -> submissionReviewers.get(s.getId()).size()));
+
+        for (Submission submission : shuffled) {
+            Long submitterId = submission.getStudent().getId();
+            Set<Long> alreadyAssigned = submissionReviewers.get(submission.getId());
+            int needed = reviewersPerSubmission - alreadyAssigned.size();
+
+            if (needed <= 0) continue;
+
+            // Eligible: not the submitter, not already assigned to this submission
+            List<User> candidates = allStudents.stream()
+                    .filter(u -> !u.getId().equals(submitterId))
+                    .filter(u -> !alreadyAssigned.contains(u.getId()))
+                    .sorted(Comparator.comparingInt(u -> reviewerLoad.getOrDefault(u.getId(), 0)))
+                    .collect(Collectors.toList());
+
+            if (candidates.size() < needed) {
+                // Relax to minimum if not enough candidates
+                needed = Math.min(needed, candidates.size());
+            }
+
+            for (int i = 0; i < needed; i++) {
+                User reviewer = candidates.get(i);
+                alreadyAssigned.add(reviewer.getId());
+                reviewerLoad.merge(reviewer.getId(), 1, Integer::sum);
+            }
+        }
+
+        // Build and persist ReviewAssignment entities
+        List<ReviewAssignment> assignments = new ArrayList<>();
+        Map<Long, Submission> submissionById = submissions.stream()
+                .collect(Collectors.toMap(Submission::getId, s -> s));
+        Map<Long, User> studentById = submissions.stream()
+                .collect(Collectors.toMap(s -> s.getStudent().getId(), Submission::getStudent, (a, b) -> a));
+
+        for (Map.Entry<Long, Set<Long>> entry : submissionReviewers.entrySet()) {
+            Submission submission = submissionById.get(entry.getKey());
+            for (Long reviewerId : entry.getValue()) {
+                assignments.add(ReviewAssignment.builder()
+                        .submission(submission)
+                        .reviewer(studentById.get(reviewerId))
+                        .status(ReviewAssignment.Status.PENDING)
+                        .build());
+            }
+        }
+
+        return reviewAssignmentRepository.saveAll(assignments);
+    }
+
+    public List<ReviewAssignment> getByAssignment(Long assignmentId) {
+        return reviewAssignmentRepository.findByAssignmentId(assignmentId);
+    }
+
+    public List<ReviewAssignment> getByReviewer(Long reviewerId) {
+        return reviewAssignmentRepository.findByReviewerId(reviewerId);
+    }
+
+    /**
+     * Returns enriched DTOs for all review assignments of a reviewer.
+     * Uses a single JOIN query — no lazy-loading, no N+1.
+     */
+    public List<ReviewAssignmentDTO> getByReviewerWithDetails(Long reviewerId) {
+        return reviewAssignmentRepository.findDTOsByReviewerId(reviewerId);
+    }
+
+    @Transactional
+    public ReviewAssignment markCompleted(Long reviewAssignmentId) {
+        ReviewAssignment ra = reviewAssignmentRepository.findById(reviewAssignmentId)
+                .orElseThrow(() -> new IllegalArgumentException("ReviewAssignment not found: " + reviewAssignmentId));
+        ra.setStatus(ReviewAssignment.Status.COMPLETED);
+        return reviewAssignmentRepository.save(ra);
+    }
+}

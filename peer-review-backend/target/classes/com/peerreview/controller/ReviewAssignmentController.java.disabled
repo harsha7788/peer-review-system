@@ -1,0 +1,55 @@
+package com.peerreview.controller;
+
+import com.peerreview.dto.ReviewAssignmentDTO;
+import com.peerreview.model.ReviewAssignment;
+import com.peerreview.service.PeerReviewAssignmentService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/review-assignments")
+public class ReviewAssignmentController {
+
+    private final PeerReviewAssignmentService peerReviewAssignmentService;
+
+    public ReviewAssignmentController(PeerReviewAssignmentService peerReviewAssignmentService) {
+        this.peerReviewAssignmentService = peerReviewAssignmentService;
+    }
+
+    /**
+     * Triggers peer review distribution for all submissions under an assignment.
+     * Idempotency-safe: throws 409 if already assigned.
+     */
+    @PostMapping("/assign/{assignmentId}")
+    public ResponseEntity<?> assign(@PathVariable Long assignmentId) {
+        try {
+            List<ReviewAssignment> result = peerReviewAssignmentService.assignPeerReviews(assignmentId);
+            return ResponseEntity.ok(result);
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(409).body(ex.getMessage());
+        }
+    }
+
+    @GetMapping("/assignment/{assignmentId}")
+    public ResponseEntity<List<ReviewAssignment>> getByAssignment(@PathVariable Long assignmentId) {
+        return ResponseEntity.ok(peerReviewAssignmentService.getByAssignment(assignmentId));
+    }
+
+    /**
+     * GET /api/review-assignments/reviewer/{studentId}
+     * Returns all review assignments for a reviewer as enriched DTOs.
+     * Includes: assignment title, submission content, submission student name, status.
+     * Data is fetched via a single JPQL JOIN — no lazy-loading issues.
+     */
+    @GetMapping("/reviewer/{studentId}")
+    public ResponseEntity<List<ReviewAssignmentDTO>> getByReviewer(@PathVariable Long studentId) {
+        return ResponseEntity.ok(peerReviewAssignmentService.getByReviewerWithDetails(studentId));
+    }
+
+    @PatchMapping("/{id}/complete")
+    public ResponseEntity<ReviewAssignment> markCompleted(@PathVariable Long id) {
+        return ResponseEntity.ok(peerReviewAssignmentService.markCompleted(id));
+    }
+}
